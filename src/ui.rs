@@ -89,20 +89,34 @@ const CGA: [(u8, u8, u8); 16] = [
 fn truecolor() -> bool {
     static TRUECOLOR: OnceLock<bool> = OnceLock::new();
     *TRUECOLOR.get_or_init(|| {
-        let setting = std::env::var(COLOR_ENV).unwrap_or_default().to_lowercase();
-        let term = std::env::var("TERM").unwrap_or_default();
-        decide_truecolor(&setting, &term)
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        decide_truecolor(
+            &var(COLOR_ENV).to_lowercase(),
+            &var("TERM"),
+            !var("STY").is_empty(),
+            !var("TMUX").is_empty(),
+        )
     })
 }
 
-fn decide_truecolor(setting: &str, term: &str) -> bool {
+/// `in_screen`: running inside GNU screen (it sets STY in every session).
+/// `in_tmux`: running inside tmux (it sets TMUX).
+fn decide_truecolor(setting: &str, term: &str, in_screen: bool, in_tmux: bool) -> bool {
     match setting {
         "16" | "ansi" | "palette" => false,
         "truecolor" | "24bit" | "rgb" => true,
-        _ => !matches!(
-            term,
-            "linux" | "dumb" | "vt100" | "vt102" | "vt220" | "ansi" | "cons25"
-        ),
+        _ => {
+            // GNU screen before 5.0, and 5.x without "truecolor on", reads
+            // the parts of an RGB colour code as separate codes, one of
+            // which resets all colours. TERM=screen* without TMUX is screen
+            // too (STY can be lost when changing user).
+            let screen = in_screen || (term.starts_with("screen") && !in_tmux);
+            !screen
+                && !matches!(
+                    term,
+                    "linux" | "dumb" | "vt100" | "vt102" | "vt220" | "ansi" | "cons25"
+                )
+        }
     }
 }
 
@@ -680,10 +694,24 @@ mod tests {
 
     #[test]
     fn colour_mode_choice() {
-        assert!(decide_truecolor("", "xterm-256color"));
-        assert!(!decide_truecolor("", "linux"));
-        assert!(!decide_truecolor("16", "xterm-256color"));
-        assert!(decide_truecolor("truecolor", "linux"));
+        assert!(decide_truecolor("", "xterm-256color", false, false));
+        assert!(!decide_truecolor("", "linux", false, false));
+        assert!(!decide_truecolor("16", "xterm-256color", false, false));
+        assert!(decide_truecolor("truecolor", "linux", false, false));
+    }
+
+    #[test]
+    fn gnu_screen_gets_the_palette() {
+        // Inside screen: STY is set.
+        assert!(!decide_truecolor("", "screen.xterm-256color", true, false));
+        // STY lost (sudo), TERM still says screen.
+        assert!(!decide_truecolor("", "screen", false, false));
+        // tmux also uses TERM=screen*, and handles RGB.
+        assert!(decide_truecolor("", "screen-256color", false, true));
+        // tmux started from inside screen: screen is still underneath.
+        assert!(!decide_truecolor("", "tmux-256color", true, true));
+        // screen 5 with "truecolor on" can ask for RGB.
+        assert!(decide_truecolor("truecolor", "screen", true, false));
     }
 
     #[test]
